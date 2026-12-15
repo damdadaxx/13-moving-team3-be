@@ -58,7 +58,8 @@ Desktop.ini
 # claude
 .agents
 .windsurf
-.claude
+.claude/*
+!.claude/skills/
 CLAUDE.md
 
 skills-lock.json
