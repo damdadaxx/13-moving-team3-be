@@ -1,4 +1,4 @@
-name: Deploy To EC2
+name: Deploy To OCI
 
 # =================================================
 # 머지(배포)용 워크플로우
@@ -37,7 +37,7 @@ jobs:
       - name: 깃헙 레포지토리 불러오기
         uses: actions/checkout@v4
 
-      - name: Node 버전 고정 (EC2와 동일하게)
+      - name: Node 버전 고정 (서버와 동일하게)
         uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -55,14 +55,14 @@ jobs:
   # CD: Test 잡이 성공해야만 실행된다
   Deploy:
     needs: Test
-    runs-on: ubuntu-latest # 깃헙액션 워크플로우가 실행되는 OS 환경. EC2 OS와 같은 필요 없음
+    runs-on: ubuntu-latest # 깃헙액션 워크플로우가 실행되는 OS 환경. 서버 OS와 같은 필요 없음
     env:
       HUSKY: 0 # CI 에서는 git hook 설치를 건너뛴다
     steps:
       - name: 깃헙 레포지토리 불러오기
         uses: actions/checkout@v4
 
-      - name: Node 버전 고정 (EC2와 동일하게)
+      - name: Node 버전 고정 (서버와 동일하게)
         uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -87,32 +87,32 @@ jobs:
       - name: 빌드
         run: npm run build
 
-      # EC2 에서 npm ci 를 돌리면 메모리가 부족해 10분 넘게 걸린다(타임아웃).
+      # 서버에서 npm ci 를 돌리면 메모리가 부족해 10분 넘게 걸린다(타임아웃).
       # 러너에서 운영 의존성만 남겨 node_modules 를 통째로 보낸다.
-      # 네이티브 모듈은 bcrypt 뿐이고 linux x64/arm64 prebuild 가 들어 있어 EC2 에서 그대로 동작한다.
+      # 네이티브 모듈은 bcrypt 뿐이고 linux x64/arm64 prebuild 가 들어 있어 서버에서 그대로 동작한다.
       - name: 운영 의존성만 남기기
         run: npm prune --omit=dev
 
-      # prisma/, prisma7.config.ts 는 EC2 에서 migrate deploy 를 돌리기 위해 함께 보낸다
+      # prisma/, prisma7.config.ts 는 서버에서 migrate deploy 를 돌리기 위해 함께 보낸다
       # src/docs 는 swagger-jsdoc 이 런타임에 원본 .ts 를 텍스트로 읽으므로 함께 보낸다 (src/config/swagger.ts)
       - name: 빌드파일 압축하기
         run: tar -czf project.tar.gz dist node_modules prisma prisma7.config.ts src/docs .env package.json package-lock.json
 
-      - name: scp 사용하여 EC2에 빌드파일 전송하기
+      - name: scp 사용하여 서버에 빌드파일 전송하기
         uses: appleboy/scp-action@v1
         with:
-          host: ${{ secrets.EC2_HOST }}
-          username: ${{ secrets.EC2_USERNAME }}
-          key: ${{ secrets.EC2_PRIVATE_KEY }}
+          host: ${{ secrets.OCI_HOST }}
+          username: ${{ secrets.OCI_USERNAME }}
+          key: ${{ secrets.OCI_PRIVATE_KEY }}
           source: project.tar.gz
-          target: /home/ec2-user/13-moving-team3-be
+          target: /opt/app
 
-      - name: SSH로 EC2에 접속해 배포하기
+      - name: SSH로 서버에 접속해 배포하기
         uses: appleboy/ssh-action@v1.0.3
         with:
-          host: ${{ secrets.EC2_HOST }} # EC2의 주소
-          username: ${{ secrets.EC2_USERNAME }} # EC2 접속 username
-          key: ${{ secrets.EC2_PRIVATE_KEY }} # EC2의 Key 파일의 내부 텍스트
+          host: ${{ secrets.OCI_HOST }} # 서버의 주소
+          username: ${{ secrets.OCI_USERNAME }} # 서버 접속 username
+          key: ${{ secrets.OCI_PRIVATE_KEY }} # 서버의 Key 파일의 내부 텍스트
           # 실패 처리는 아래 스크립트의 set -e 와 exit 코드로 한다.
           # (script_stop 은 스크립트를 줄 단위로 가공해 for / if 같은 여러 줄 구문과 맞지 않을 수 있다)
           script: |
@@ -128,13 +128,13 @@ jobs:
             # - DB 마이그레이션은 되돌리지 않는다. 이전 코드와 호환되도록(컬럼 추가 위주) 작성한다.
             # - uploads/ 처럼 목록에 없는 파일은 건드리지 않는다.
 
-            # EC2 의 node / npm / pm2 는 nvm 으로 설치돼 있다.
-            # 비대화형 SSH 세션에서는 nvm 이 로드되지 않을 수 있어 직접 불러온다. (set -e 전에 불러온다)
+            # node / npm / pm2 가 nvm 으로 설치된 서버라면 비대화형 SSH 세션에서 로드되지 않으므로
+            # 직접 불러온다. 시스템에 설치된 서버에는 nvm.sh 가 없어 건너뛴다. (set -e 전에 불러온다)
             export NVM_DIR="$HOME/.nvm"
-            . "$NVM_DIR/nvm.sh"
+            if [ -s "$NVM_DIR/nvm.sh" ]; then . "$NVM_DIR/nvm.sh"; fi
             set -eo pipefail
 
-            APP=/home/ec2-user/13-moving-team3-be
+            APP=/opt/app
             STAGE="$HOME/.moving-deploy/new"
             PREV="$HOME/.moving-deploy/prev"
             ITEMS="dist node_modules prisma prisma7.config.ts src/docs .env package.json package-lock.json"
@@ -142,9 +142,10 @@ jobs:
 
             start_server() {
               cd "$APP"
-              pm2 delete moving-be >/dev/null 2>&1 || true
+              # 떠 있으면 restart, 없으면 start. delete 후 start 보다 중단 시간이 짧다
               # 진입점은 dist/server.js, NODE_ENV=production 이어야 쿠키 secure 등 운영 설정이 적용된다
-              NODE_ENV=production pm2 start dist/server.js --name moving-be
+              NODE_ENV=production pm2 restart moving-be --update-env ||
+                NODE_ENV=production pm2 start dist/server.js --name moving-be
               pm2 save
             }
 
@@ -218,6 +219,6 @@ jobs:
             if is_healthy; then
               echo "이전 버전으로 복구했습니다. 배포는 실패로 처리합니다."
             else
-              echo "이전 버전도 응답하지 않습니다. EC2 에서 pm2 logs moving-be 를 확인하세요."
+              echo "이전 버전도 응답하지 않습니다. 서버에서 pm2 logs moving-be 를 확인하세요."
             fi
             exit 1
